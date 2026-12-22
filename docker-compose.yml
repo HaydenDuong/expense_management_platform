@@ -9,11 +9,64 @@ services:
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+
     ports:
       - "${POSTGRES_HOST_PORT}:${POSTGRES_CONTAINER_PORT}"
+
     volumes:
       - postgres_data:/var/lib/postgresql/data
+  
+  minio:
+    container_name: expense-management-minio-file-storage
+
+    image: quay.io/minio/aistor/minio:latest
+
+    # The bracket make this a YAML list.
+    # Each item is a separate part of the startup command.
+    # Read it as: "minio server /mnt/data --license /minio.license --console-address :9001"
+    # "minio server /mnt/data" : starts the object storage server and uses "/mnt/data" for its data.
+    # "--license /minio.license" : tells the process qhere to read the license inside the container.
+    # "--console-address :9001" : gives the browser console a fixed port inside the container.
+    # The object API uses port 9000
+    command: ["minio", "server", "/mnt/data", "--license", "/minio.license", "--console-address", ":9001"]
+    
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    
+    # "host address : host port : container port"
+    # Docker listens on port 9001 on this local machine and forward traffic to port 9001 inside the container.
+    # Binding to 127.0.0.1 keeps the published ports on this local machine's loopback interface
+    # "9000" is where this C# application, runnning on this local machine, will send object requests.
+    # "9001" is where this local machine browser opens the management console.
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    
+    # There are 2 mounts here, each introduced by a dash
+    volumes:
+
+      # 1. "minio_data:/mnt/data" : attaches a Docker-managed named volume /mnt/data - same pattern as PostgreSQL uses with postgres_data
+      # MinIO writes object data there, and the data survives container replacement as long as this volume is kept
+      - minio_data:/mnt/data
+
+      # 2. "type: bind" : makes a specific file from the local machine available inside the container
+      - type: bind
+
+        # "source": resolves to "./minio.license" from ".env"
+        source: ${MINIO_LICENSE_PATH}
+
+        # "target": is the path MinIO sees, "/minio.license"
+        target: /minio.license
+
+        # allows MinIO ro read the file while preventing writes through the mount
+        read_only: true
+
+        bind:  
+          # Makes a missing source fail instead of letting Docker create a directory at that path
+          create_host_path: false
 
 volumes:
   postgres_data:
+  minio_data:
     

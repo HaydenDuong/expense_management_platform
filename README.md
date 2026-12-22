@@ -58,8 +58,8 @@ The current implementation focuses on authentication, user-owned expense data, r
 
 ## Architecture
 
-    - Current: ASP.NET Core monolith with separated controllers, contracts, models, services, and infrastructure.
-    - Direction: Progressively modularise business capabilities as the application grows
+    - **Current:** ASP.NET Core monolith with separated controllers, contracts, models, services, and infrastructure.
+    - **Direction:** Progressively modularise business capabilities as the application grows
 
 ## Roadmap
 

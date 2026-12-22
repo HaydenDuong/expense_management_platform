@@ -12,8 +12,9 @@ obj/
 Thumbs.db
 .DS_Store
 
-# Local secrets
+# Local secrets & license files
 .env
+*.license
 
 # Folders
 test_files

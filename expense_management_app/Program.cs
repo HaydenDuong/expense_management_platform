@@ -74,3 +74,6 @@ if (app.Environment.IsDevelopment())
 }
 
 app.Run();
+
+// Entry point for WebApplicationFactory in the integration tests.
+public partial class Program { }

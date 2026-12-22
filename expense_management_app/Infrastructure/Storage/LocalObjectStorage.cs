@@ -27,6 +27,41 @@ public sealed class LocalObjectStorage : IObjectStorage
         _logger = logger;
     }
 
+       private string ResolveFullPath(string storageKey)
+    {
+        if (string.IsNullOrWhiteSpace(storageKey))
+        {
+            throw new ArgumentException(
+                "Storage key is required.",
+                nameof(storageKey));
+        }
+
+        if (Path.IsPathRooted(storageKey))
+        {
+            throw new ArgumentException(
+                "Storage key must be relative.",
+                nameof(storageKey));
+        }
+
+        var platformRelativePath = storageKey.Replace('/', Path.DirectorySeparatorChar);
+
+        var fullPath = Path.GetFullPath(
+            Path.Combine(_rootPath, platformRelativePath));
+        
+        var relativePath = Path.GetRelativePath(_rootPath, fullPath);
+
+        if (relativePath == ".." || 
+            relativePath.StartsWith(
+                $"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal) || Path.IsPathRooted(relativePath))
+        {
+            throw new ArgumentException(
+                "Storage key resolves outside the storage root.",
+                nameof(storageKey));
+        }
+
+        return fullPath;
+    }
+
     public async Task UploadAsync(
         string storageKey,
         Stream content,
@@ -101,7 +136,13 @@ public sealed class LocalObjectStorage : IObjectStorage
         string storageKey,
         CancellationToken cancellationToken = default)
     {
-        throw new NotImplementedException();
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var fullPath = ResolveFullPath(storageKey);
+
+        Stream stream = File.OpenRead(fullPath);
+
+        return Task.FromResult(stream);
     }
 
     public Task DeleteAsync(
@@ -115,40 +156,5 @@ public sealed class LocalObjectStorage : IObjectStorage
         File.Delete(fullPath);
 
         return Task.CompletedTask;
-    }
-
-    private string ResolveFullPath(string storageKey)
-    {
-        if (string.IsNullOrWhiteSpace(storageKey))
-        {
-            throw new ArgumentException(
-                "Storage key is required.",
-                nameof(storageKey));
-        }
-
-        if (Path.IsPathRooted(storageKey))
-        {
-            throw new ArgumentException(
-                "Storage key must be relative.",
-                nameof(storageKey));
-        }
-
-        var platformRelativePath = storageKey.Replace('/', Path.DirectorySeparatorChar);
-
-        var fullPath = Path.GetFullPath(
-            Path.Combine(_rootPath, platformRelativePath));
-        
-        var relativePath = Path.GetRelativePath(_rootPath, fullPath);
-
-        if (relativePath == ".." || 
-            relativePath.StartsWith(
-                $"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal) || Path.IsPathRooted(relativePath))
-        {
-            throw new ArgumentException(
-                "Storage key resolves outside the storage root.",
-                nameof(storageKey));
-        }
-
-        return fullPath;
     }
 }

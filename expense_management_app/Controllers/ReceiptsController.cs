@@ -6,6 +6,7 @@ using expense_management_app.Contracts.Receipts.Requests;
 using expense_management_app.Contracts.Receipts.Responses;
 using expense_management_app.Infrastructure.Persistence;
 using expense_management_app.Models.Receipts;
+using expense_management_app.Services.Storage;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -19,13 +20,21 @@ public class ReceiptsController : ControllerBase
 {
     private readonly AppDbContext _context;
     private readonly ILogger<ReceiptsController> _logger;
+    private readonly IObjectStorage _objectStorage;
 
     public ReceiptsController(
         AppDbContext context, 
-        ILogger<ReceiptsController> logger)
+        ILogger<ReceiptsController> logger,
+
+        // `objectStorage` is the parameter ASP.NET supploes when it creates the controller
+        // `_objectStorage` is the field that remembers `objectStorage` so our action methods can use it later.
+        // The controller (ReceiptController) holds whatever value pass in as objectStorage as an IObjectStorage.
+        // When the controller calls for `UploadAsync`, C# runs that instance's implementation (LocalObjectStorage's implementation - functions written in it)
+        IObjectStorage objectStorage)
     {
         _context = context;
         _logger = logger;
+        _objectStorage = objectStorage;
     }
 
     [HttpGet]
@@ -150,6 +159,48 @@ public class ReceiptsController : ControllerBase
         return Ok(response);
     }
     
+    [HttpGet("{receiptId}/download")]
+    public async Task<ActionResult> DownloadReceipt(
+        [FromRoute] int receiptId)
+    {
+        if (!TryGetCurrentUserId(out var userId))
+        {
+            _logger.LogWarning("Request rejected because the subject claim is missing or invalid.");
+            return Unauthorized();
+        }
+
+        var receipt = await _context.Receipts
+            .AsNoTracking()
+            .FirstOrDefaultAsync(r => r.Id == receiptId && r.AppUserId == userId);
+        
+        if (receipt is null)
+        {
+            _logger.LogWarning("Cannot retrieved this receipt {ReceiptId}", receiptId);
+            return NotFound();
+        }
+
+        Stream stream;
+
+        try
+        {
+            stream = await _objectStorage.DownloadAsync(
+                receipt.StorageKey,
+                HttpContext.RequestAborted
+            );
+        }
+        catch (IOException ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            _logger.LogWarning(ex, "Stored file is missing for receipt {ReceiptId}.", receiptId);
+            return NotFound();
+        }
+
+        // `File()` method is inherited from `: ControllerBase`
+        // `NotFound()`, `Unauthorized()` are the inherited methods as well from `: ControllerBase`
+        // `ControllerBase.File(...)` has several overloads - this means the same method name can accept different argument lists.
+        // The following code line: sends the bytes and sets the content type, and suggests a filename (receipt.OriginalFileName)
+        // We can pass in just File(stream, receipt.ContentType) as well
+        return File(stream, receipt.ContentType, receipt.OriginalFileName);
+    }
 
     [HttpPost]
     [RequestSizeLimit(10 * 1024 * 1024)] // protects the HTTP request pipeline
@@ -251,24 +302,6 @@ public class ReceiptsController : ControllerBase
         }
 
         // Save this file
-        // Current: Locally
-        var uploadRoot = Path.Combine(
-            Directory.GetCurrentDirectory(),
-            // "..", == if you want to move "uploaded-receipts" to above level of the current directory()
-            "uploaded-receipts");
-        
-        var safeRelativePath = storageKey.Replace('/', Path.DirectorySeparatorChar);
-        var fullPath = Path.Combine(uploadRoot, safeRelativePath);
-        var directory = Path.GetDirectoryName(fullPath);
-
-        if (directory is null)
-        {
-            _logger.LogWarning("Request rejected due to internal server error.");
-            return StatusCode(StatusCodes.Status500InternalServerError);
-        }
-
-        Directory.CreateDirectory(directory);
-
         var receipt = new Receipt
         {
             AppUserId = userId,
@@ -282,28 +315,42 @@ public class ReceiptsController : ControllerBase
             UpdatedAt = now
         };
 
+        // Open a fresh stream because the hashing step read the earlier one.
+        await using (var uploadStream = request.File.OpenReadStream())
+        {
+            await _objectStorage.UploadAsync(
+                storageKey,
+                uploadStream,
+                receipt.ContentType
+            );
+        }
+
+        // Reaching here means the upload succeeded
         try
         {
-            await using var fileStream = System.IO.File.Create(fullPath);
-
-            await request.File.CopyToAsync(fileStream);
-            _logger.LogInformation("The uploaded receipt is successfully saved to local disk.");
-
             _context.Receipts.Add(receipt);
-
             await _context.SaveChangesAsync();
-            _logger.LogInformation("This receipt is succesfully saved to the database.");
-
         }
         catch
         {
-            if (System.IO.File.Exists(fullPath))
+            try
             {
-                System.IO.File.Delete(fullPath);
+                await _objectStorage.DeleteAsync(storageKey);
+            }
+            catch (Exception cleanupException)
+            {
+                _logger.LogError(
+                    cleanupException,
+                    "Failed to remove uploaded receipt {StorageKey} after the database save failed.",
+                    storageKey
+                );
             }
 
             throw;
         }
+
+        // Log reports successful UploadAsync()
+        _logger.LogInformation("Receipt {ReceiptId} was saved.", receipt.Id);
 
         var response = new ReceiptResponse
         {
@@ -346,28 +393,21 @@ public class ReceiptsController : ControllerBase
             return Conflict();
         }
 
-        var uploadRoot = Path.Combine(
-            Directory.GetCurrentDirectory(),
-            "uploaded-receipts");
-        
-        var safeRelativePath = receipt.StorageKey.Replace('/', Path.DirectorySeparatorChar);
-        var fullPath = Path.Combine(uploadRoot, safeRelativePath);
-
         _context.Receipts.Remove(receipt);
         await _context.SaveChangesAsync();
         _logger.LogInformation("Delete request for this receipt is successed.");
 
         try
         {
-            if (System.IO.File.Exists(fullPath))
-            {
-                System.IO.File.Delete(fullPath);
-                _logger.LogWarning("Related file has been deleted for storage successfully.");
-            }
+            await _objectStorage.DeleteAsync(receipt.StorageKey);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to delete local receipt file {StorageKey}", receipt.StorageKey);
+            _logger.LogError(
+                ex, 
+                "Receipt {ReceiptId} was removed from the database, but deleting storage object {StorageKey} failed.", 
+                receipt.Id,
+                receipt.StorageKey);
         }
         
         return NoContent();

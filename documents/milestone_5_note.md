@@ -19,43 +19,40 @@
 
 ## Tasks
 
-    Storage Abstraction
-        - Create interface: "IObjectStorage"
-        - Implement:
-            "LocalStorage"
-            "MinIOStorage"
-            "S3Storage"
-        - Later:
-            Azure Blob Storage - can be added without changing business logic.
+### Storage abstraction
 
-    Upload
-        - [ ] Upload stream.
-        - [ ] Generate unique filename.
-        - [ ] Folder per user.
-        - [ ] Folder per year / month. (e.g: receipts/user-123/2026/07/uuid.jpg)
+- [x] Define `IObjectStorage` for upload, download, and delete.
+- [x] Support local disk through `LocalObjectStorage`.
+- [x] Support MinIO and Amazon S3 through `S3CompatibleObjectStorage`.
+- [x] Select one backend per running API through `Storage:Provider` and dependency injection.
 
-    Download
-        - [ ] Download stream.
-        - [ ] Signed URL.
-        - [ ] Authorization.
+### Upload and metadata
 
-    Delete
-        - [ ] Delete object.
-        - [ ] Delete metadata.
-        - [ ] Soft delete.
+- [x] Upload the receipt stream to the selected storage backend.
+- [x] Generate a unique storage key with a GUID and group keys by user and year/month.
+- [x] Store only receipt metadata in PostgreSQL, including `StorageKey`, `ContentHash`, `FileSize`, and `CreatedAt`.
 
-    Metadata
-        - Store:
-            "Storage Provider"
-            "Storage Key"
-            "Checksum"
-            "Content Length"
-            "Created Time"
+### Download and delete
 
-    Future
-        - Compression.
-        - Encryption.
-        - Versioning.
+- [x] Stream the receipt through the API and check ownership before reading storage.
+- [x] Hard-delete the receipt metadata and attempt to delete its object from storage.
+
+### Verification
+
+- [x] Cover upload, duplicate-key protection, download, and delete in the storage integration tests.
+- [x] Verify the API's download behavior for the owner and another user in receipt integration tests.
+- [x] Verify the S3 flow through Postman. Upload returned `201` and the object appeared in AWS. Download returned `200` with the PDF. After delete, the object was gone and the owner received `404` when requesting the receipt.
+
+### Phạm vi hoàn thành và phần để sau
+
+Phần cốt lõi của Milestone 5 đã hoàn thành. Mỗi lần chạy API chọn một backend từ cấu hình. Khi đổi provider hoặc đổi bucket, các receipt cũ vẫn trỏ theo key đã lưu và cần được đọc bằng cấu hình kho cũ hoặc được di chuyển sang kho mới.
+
+- [ ] Lưu `StorageProvider` cho từng receipt, lên kế hoạch migration cho dữ liệu cũ và chọn đúng backend khi download hoặc delete.
+- [ ] Thêm signed URL. Hiện tại backend kiểm tra quyền sở hữu rồi stream file về cho client.
+- [ ] Thêm soft delete nếu cần khôi phục receipt. Hiện tại API dùng hard delete.
+- [ ] Kiểm thử các lỗi khi ghi PostgreSQL hoặc khi storage không xoá được object. Code hiện thử xoá object nếu lưu metadata thất bại. Nếu xoá metadata thành công và xoá object thất bại, API ghi log và vẫn có thể trả `204`.
+
+Các hướng mở rộng khác gồm Azure Blob Storage, compression, encryption và versioning.
 
 ## Notes
 
@@ -67,8 +64,19 @@
     IObjectStorage
             |
             +-- LocalObjectStorage
-            +-- MinioObjectStorage
-            +-- S3ObjectStorage
+            +-- S3CompatibleObjectStorage (MinIO or Amazon S3)
+
+### Vì sao MinIO và Amazon S3 dùng chung một class?
+
+Ban đầu mình dự tính mỗi backend có một class riêng. Khi làm MinIO, mình đã dùng AWS SDK để gửi các lệnh S3. Đến lúc thêm Amazon S3, ba thao tác vẫn giống nhau. Upload tạo request từ bucket, key và stream. Download đọc object theo bucket và key. Delete gửi lệnh xoá object theo bucket và key. Vì vậy, mình đổi tên class ban đầu thành `S3CompatibleObjectStorage` để dùng chung phần code đó.
+
+- Nhánh `Minio` trong DI tạo `IAmazonS3` với địa chỉ MinIO, ví dụ `http://127.0.0.1:9000`, rồi truyền client và tên bucket MinIO vào constructor.
+- Nhánh `S3` tạo `IAmazonS3` với region của bucket AWS, rồi truyền client và tên bucket AWS vào cùng constructor.
+- Nhánh `Local` dùng `LocalObjectStorage` vì các thao tác thực sự khác. Nó làm việc với thư mục và file trên đĩa.
+
+Ví dụ khi controller gọi `UploadAsync(key, stream, contentType)`, class dùng chung đưa tên bucket vào request rồi gọi `_client.PutObjectAsync(...)`. Client quyết định gửi request đến máy chủ nào. Nếu mình sửa cách xử lý trùng key ở class dùng chung, cả hai nhánh sẽ nhận thay đổi đó. Một class riêng sẽ có ích nếu một backend cần hành vi riêng.
+
+Test MinIO vẫn mang tên `MinioObjectStorageTests` vì nó kết nối tới MinIO. Khi thêm test với Amazon S3, bộ test đó cũng có thể tạo `S3CompatibleObjectStorage`, lần này với client và bucket AWS.
 
 ### The learning sequence for this Milestone
 
@@ -95,17 +103,12 @@
                         // Uses FileStream and local directories
                     }
 
-                    public class MinioObjectStorage : IObjectStorage
+                    public class S3CompatibleObjectStorage : IObjectStorage
                     {
-                        // Uses the MinIO client
-                    }
-
-                    public class S3ObjectStorage : IObjectStorage
-                    {
-                        // Uses the AWS S3 SDK
+                        // Uses the AWS S3 SDK with a client configured for MinIO or Amazon S3
                     }
             
-            They are sharing the same operations but the implementation for each of them is different:
+            The contract exposes the same operations across all three backends. MinIO and Amazon S3 share the same implementation.
 
                 | Contract operation | Local                | MinIO                     | Amazon S3               |
                 |--------------------|----------------------|---------------------------|-------------------------|
@@ -123,7 +126,7 @@
                 {
                     // local logic
                 }
-                else if (provider == "MinIO")
+                else if (provider == "Minio")
                 {
                     // MinIO logic
                 }
@@ -136,9 +139,11 @@
 
                 services.AddScoped<IObjectStorage, LocalObjectStorage>();
         
-            Later, this registration can be changed into:
+            In MinIO or S3 mode, DI registers an IObjectStorage factory that returns:
 
-                services.AddScoped<IObjectStorage, MinioObjectStorage>();
+                new S3CompatibleObjectStorage(client, options.BucketName)
+
+            The selected branch supplies the client and options used by that factory.
             
             While the controller remain unchanged.
         
@@ -147,14 +152,13 @@
             ReceiptsController ──depends on──> IObjectStorage
 
             LocalObjectStorage ──implements──> IObjectStorage
-            MinioObjectStorage ──implements──> IObjectStorage
-            S3ObjectStorage ─────implements──> IObjectStorage
+            S3CompatibleObjectStorage ──implements──> IObjectStorage
 
         Sum-up:
 
             We created IObjectStorage so application code can depend on a stable storage contract instead of depending directly on local filesystem, MinIO, or Amazon S3 APIs. 
             
-            Each provider offers the same application-level operations through different internal mechanisms, allowing dependency injection to replace the provider without changing receipt business logic.
+            DI selects local filesystem storage or configures the shared S3-compatible implementation for MinIO or Amazon S3. Receipt business logic uses the same contract in all three modes.
 
     Questions:
 
@@ -274,11 +278,8 @@
         LocalObjectStorage:
             Maps it to C:\...\uploaded-receipts\receipts\7\2026\08\abc.pdf
 
-        MinioObjectStorage:
-            Maps it to an object inside a bucket
-
-        S3ObjectStorage:
-            Maps it to an object inside an S3 bucket
+        S3CompatibleObjectStorage:
+            Uses it as the object key in the configured MinIO or Amazon S3 bucket.
 
 3. Extract the existing local filesystem behavior into LocalObjectStorage.
 
@@ -368,8 +369,7 @@
 
                     IObjectStorage
                         ├── LocalObjectStorage
-                        ├── MinioObjectStorage
-                        └── S3ObjectStorage
+                        └── S3CompatibleObjectStorage (MinIO or Amazon S3)
                     
                     We expect new storage providers to implement "IObjectStorage" instead of inherit from another storage provider
 
@@ -469,10 +469,8 @@
 
                 Local deletion is synchronous, because .NET has no "File.DeleteAsync()" method
 
-                But future storage providers, like MinIO, Amazon S3, will performing network operations, which means time will be consumed while waiting for the operation to complete:
-                            MinioObjectStorage.DeleteAsync(...)
-                            S3ObjectStorage.DeleteAsync(...)
-                    These will definitely be asynchronous.
+                MinIO and Amazon S3 both perform deletion over the network.
+                S3CompatibleObjectStorage.DeleteAsync(...) awaits the SDK call to the selected server.
 
                 The interface, thus, needs one consistent contract: Task DeleteAsync(...)
 
@@ -482,11 +480,8 @@
                         Performs synchronous File.Delete
                         Returns Task.CompletedTask
 
-                    MinioObjectStorage
-                        Awaits a network deletion request
-
-                    S3ObjectStorage
-                        Awaits a network deletion request
+                    S3CompatibleObjectStorage
+                        Awaits a network deletion request to MinIO or Amazon S3
                 
                 Sum-up:
                     UploadAsync returns a Task, but because it is declared async, the compiler creates and completes that task around the awaited copy operation. 
@@ -609,7 +604,7 @@
 4. Refactor upload and deletion to use the interface.
 5. Add configuration and provider selection through dependency injection.
 6. Add MinIO locally through Docker.
-7. Implement object download/access, authorization, and signed URLs.
-8. Decide deliberately between hard delete and soft delete.
-9. Add storage metadata and migration changes.
-10. Test failure and cleanup behavior, not merely the successful path.
+7. Stream downloads through the authorized API. Signed URLs are deferred.
+8. Use hard delete for the current flow. Soft delete is deferred.
+9. Keep receipt metadata in PostgreSQL. Per-receipt provider tracking and its migration are deferred.
+10. Cover duplicate-key failures and normal test cleanup. Further failure and cleanup tests are listed in the deferred checklist above.
